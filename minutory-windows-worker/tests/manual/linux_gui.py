@@ -19,6 +19,9 @@ class LocalApi:
     def list_clients(self):
         return [{"id": 1, "name": "Linux smoke client"}]
 
+    def find_meetings_starting_at(self, start_times):
+        return ()
+
 
 class DisabledAsr:
     def transcribe(self, *args, **kwargs):

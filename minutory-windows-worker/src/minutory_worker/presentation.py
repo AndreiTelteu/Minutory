@@ -3,7 +3,7 @@ from __future__ import annotations
 import shutil
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -470,6 +470,7 @@ class ProcessingCoordinator:
         self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="minutory-io")
         self._lock = threading.RLock()
         self._scheduled: dict[str, str] = {}
+        self._queued: dict[str, Future[WorkerItem]] = {}
         self._gpu_item: str | None = None
         self._gpu_stage: Stage | None = None
         self._io_stages: dict[str, Stage | None] = {}
@@ -508,7 +509,9 @@ class ProcessingCoordinator:
             return True
 
     def _submit_gpu(self, item_id: str, operation: str) -> None:
-        future = self._gpu_executor.submit(self._run_gpu, item_id, operation)
+        with self._lock:
+            future = self._gpu_executor.submit(self._run_gpu, item_id, operation)
+            self._queued[item_id] = future
         future.add_done_callback(lambda result: self._gpu_done(item_id, operation, result))
 
     def _submit_io(self, item_id: str, operation: str) -> None:
@@ -540,6 +543,10 @@ class ProcessingCoordinator:
 
     def _run_gpu(self, item_id: str, operation: str) -> WorkerItem:
         with self._lock:
+            self._queued.pop(item_id, None)
+            if self._closed:
+                # The lane can pick up one more item before close() empties the queue.
+                raise CancelledError
             self._gpu_item = item_id
             self._gpu_stage = None
             self._cancel = threading.Event()
@@ -673,6 +680,9 @@ class ProcessingCoordinator:
     def _gpu_done(self, item_id: str, operation: str, future: Future[WorkerItem]) -> None:
         try:
             result: object = future.result()
+        except CancelledError:
+            self._finalize(item_id, "stopped", None)
+            return
         except Exception as exception:
             self._finalize(item_id, "failed", exception)
             return
@@ -699,7 +709,19 @@ class ProcessingCoordinator:
     def _finalize(self, item_id: str, kind: str, result: object) -> None:
         with self._lock:
             self._scheduled.pop(item_id, None)
+            self._queued.pop(item_id, None)
         self._event_sink(kind, item_id, result)
+
+    def stop_queued(self, item_id: str) -> bool:
+        """Take an item back out of the queue; refused once its processing has started."""
+        with self._lock:
+            future = self._queued.get(item_id)
+        # A successful cancel runs _gpu_done right here, so do it outside the lock.
+        return future is not None and future.cancel()
+
+    def is_queued(self, item_id: str) -> bool:
+        with self._lock:
+            return item_id in self._queued
 
     def cancel_current_media(self) -> bool:
         with self._lock:

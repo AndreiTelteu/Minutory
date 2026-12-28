@@ -386,3 +386,86 @@ def test_failed_duplicate_lookup_is_reported_and_can_run_again(qtbot, duplicate_
     window.check_duplicates()
     wait_for_lookups(qtbot, window, 4)
     assert not card.duplicate.isHidden()
+
+
+def test_queued_item_can_be_stopped_edited_and_started_again(qtbot, store, item, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from minutory_worker.domain import WorkerItem
+    from minutory_worker.gui.window import MainWindow
+    from minutory_worker.presentation import QueueController
+
+    waiting = WorkerItem(source=item.source, title="Waiting", client_id=52)
+    store.add_item(waiting)
+
+    class Api:
+        def list_clients(self):
+            return [{"id": 52, "name": "Client"}]
+
+        def find_meetings_starting_at(self, start_times):
+            return ()
+
+    class Orchestrator:
+        def __init__(self):
+            self.store = store
+            self.api = Api()
+            self.work_dir = tmp_path / "work"
+            self.languages = {}
+            self.release = threading.Event()
+
+        def process_stages(self, item_id, stages, *, cancel=None, on_stage=None, on_progress=None):
+            self.languages.setdefault(item_id, store.get_item(item_id).language)
+            assert self.release.wait(5)
+            return store.get_item(item_id)
+
+    orchestrator = Orchestrator()
+    window = MainWindow(QueueController(store, orchestrator.api, timezone="Europe/Bucharest"), orchestrator)
+    qtbot.addWidget(window)
+    window.show()
+    window.activateWindow()
+    qtbot.waitUntil(lambda: bool(window.clients) and window.isActiveWindow())
+    running_card, card = window.cards[item.item_id], window.cards[waiting.item_id]
+    assert not card.stop.isEnabled()
+
+    def click_twice(button):
+        # Resolve the target again for the second click, as a real double-click would.
+        position = button.mapTo(window, button.rect().center())
+        for _ in range(2):
+            target = window.childAt(position)
+            qtbot.mouseClick(target, Qt.MouseButton.LeftButton, pos=target.mapFrom(window, position))
+            QApplication.processEvents()
+
+    window.start_pending()
+    qtbot.waitUntil(lambda: item.item_id in orchestrator.languages and not running_card.stop.isEnabled())
+    assert card.stop.isEnabled()
+    assert not card.start.isEnabled()
+    assert not card.language.isEnabled()
+
+    window.scroll_area.ensureWidgetVisible(card.stop)
+    QApplication.processEvents()
+    click_twice(card.stop)
+    assert not card.stop.isEnabled()
+    assert not window.coordinator.is_scheduled(waiting.item_id)
+    assert card.start.isEnabled()
+    assert card.language.isEnabled()
+    assert "taken out of the queue" in window.notice.text()
+    assert window.coordinator.is_scheduled(item.item_id)
+
+    card.language.setCurrentIndex(card.language.findData("en"))
+    click_twice(card.start)
+    assert window.coordinator.is_queued(waiting.item_id)
+    assert card.stop.isEnabled()
+
+    card.stop.setFocus()
+    qtbot.keyClick(card.stop, Qt.Key.Key_Space)
+    assert not window.coordinator.is_scheduled(waiting.item_id)
+    assert window.focusWidget() is card.language
+    card.start.setFocus()
+    qtbot.keyClick(card.start, Qt.Key.Key_Space)
+    assert window.coordinator.is_queued(waiting.item_id)
+    assert window.focusWidget() not in (card.stop, card.remove)
+    orchestrator.release.set()
+    qtbot.waitUntil(lambda: not window.coordinator.busy)
+    assert orchestrator.languages == {item.item_id: "ro", waiting.item_id: "en"}
+    window.coordinator.close()

@@ -80,6 +80,10 @@ file remains **New** and fully editable: choose a client, review or edit the
 suggested title/date, and select a compression preset before pressing **Start
 processing**. That explicit action schedules its pipeline; if another item is
 already using the GPU lane, this item shows **Scheduled** until it begins.
+**Stop**, available while an item is still waiting, takes only that item out of the
+queue so it can be edited, for example to correct its language. **Start
+processing** then puts it back at the end of the queue. An item that has already
+started cannot be stopped this way.
 **Preflight unprobed** remains available for an explicit probe-only check.
 If the server already has a meeting with the same start time as a queued file
 (detected from its name or edited by hand), the card shows a warning that links

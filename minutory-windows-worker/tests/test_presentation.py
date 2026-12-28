@@ -414,9 +414,7 @@ def test_io_lane_failure_does_not_block_gpu_lane(item: WorkerItem) -> None:
     assert coordinator.start(second.item_id)
     assert orchestrator.transcribe_started_during_io.wait(1)
     orchestrator.io_release.set()
-    wait_until(lambda: not coordinator.busy)
-    assert ("failed", item.item_id) in events
-    assert ("completed", second.item_id) in events
+    wait_until(lambda: {("failed", item.item_id), ("completed", second.item_id)} <= set(events))
     assert coordinator.close()
 
 
@@ -432,6 +430,63 @@ def test_gpu_lane_failure_skips_io_and_retry_recovers(item: WorkerItem) -> None:
     wait_until(lambda: not coordinator.busy)
     assert orchestrator.calls.count(item.item_id) == 6
     assert coordinator.close()
+
+
+def test_only_a_queued_item_can_be_stopped_and_started_again(item: WorkerItem) -> None:
+    second = WorkerItem(source=item.source, title="Second")
+    third = WorkerItem(source=item.source, title="Third")
+    orchestrator = SerialOrchestrator([item, second, third])
+    events: list[tuple[str, str]] = []
+    coordinator = ProcessingCoordinator(
+        orchestrator, event_sink=lambda kind, item_id, _value: events.append((kind, item_id))
+    )
+    assert coordinator.start_pending() == 3
+    assert orchestrator.started.wait(1)
+    assert not coordinator.is_queued(item.item_id)
+    assert not coordinator.stop_queued(item.item_id)
+
+    assert coordinator.is_queued(second.item_id)
+    assert coordinator.stop_queued(second.item_id)
+    assert not coordinator.is_scheduled(second.item_id)
+    assert not coordinator.stop_queued(second.item_id)
+    assert ("stopped", second.item_id) in events
+
+    assert coordinator.start(second.item_id)
+    orchestrator.release.set()
+    wait_until(lambda: sum(kind == "completed" for kind, _ in events) == 3)
+    started = [item_id for kind, item_id in events if kind == "started"]
+    assert started == [item.item_id, third.item_id, second.item_id]
+    assert not any(kind == "failed" for kind, _ in events)
+    assert coordinator.close()
+
+
+def test_closing_does_not_start_the_next_queued_item(item: WorkerItem) -> None:
+    items = [item, *(WorkerItem(source=item.source, title=f"Item {index}") for index in range(5))]
+
+    class CancellableOrchestrator(SerialOrchestrator):
+        def process_stages(self, item_id, stages, *, cancel=None, on_stage=None, on_progress=None):
+            self.calls.append(item_id)
+            self.started.set()
+            assert cancel.wait(1), "a queued item started while closing"
+            raise RuntimeError("cancelled")
+
+    orchestrator = CancellableOrchestrator(items)
+    events: list[tuple[str, str]] = []
+
+    def slow_window(kind, item_id, _value):
+        events.append((kind, item_id))
+        if kind == "stopped":
+            time.sleep(0.05)  # Rendering gives the lane time to reach for the next item.
+
+    coordinator = ProcessingCoordinator(orchestrator, event_sink=slow_window)
+    coordinator.start_pending()
+    assert orchestrator.started.wait(1)
+    assert coordinator.close()
+    assert orchestrator.calls == [item.item_id]
+    assert {item_id for kind, item_id in events if kind == "stopped"} == {
+        queued.item_id for queued in items[1:]
+    }
+    assert not coordinator.busy
 
 
 def test_preflight_and_artifact_dispatch_are_scheduled_and_deduplicated(item: WorkerItem) -> None:

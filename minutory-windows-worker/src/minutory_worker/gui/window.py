@@ -120,6 +120,8 @@ QPushButton#ghost:hover { background: #2a2a2d; color: #ffffff; }
 QPushButton#dangerGhost { border-color: transparent; color: #c9c9d1; }
 QPushButton#dangerGhost:hover { background: rgba(239, 68, 68, 0.10); color: #f87171; }
 QPushButton:disabled, QToolButton:disabled { color: #5f5f66; border-color: #2a2a2d; background: transparent; }
+QPushButton#primary:disabled { background: #27272a; border-color: #2a2a2d; color: #71717a; }
+QPushButton#dangerGhost:disabled, QPushButton#ghost:disabled { color: #5f5f66; }
 QProgressBar {
   background: #171718; border: 0; border-radius: 2px; height: 4px;
   min-height: 4px; max-height: 4px; text-align: center;
@@ -410,6 +412,9 @@ class ItemCard(QFrame):
         actions.setSpacing(6)
         self.start = QPushButton("Start processing")
         self.start.setObjectName("primary")
+        self.stop = QPushButton("Stop")
+        self.stop.setToolTip("Take this item out of the queue; available until it starts")
+        self.stop.setEnabled(False)
         self.retry_video = QPushButton("Retry video")
         self.retry_audio = QPushButton("Retry audio")
         self.retry_transcript = QPushButton("Retry transcript")
@@ -445,6 +450,7 @@ class ItemCard(QFrame):
         self.copy_details = QPushButton("Copy diagnostics")
         self.copy_details.setObjectName("ghost")
         actions.addWidget(self.start)
+        actions.addWidget(self.stop)
         actions.addWidget(self.remove)
         actions.addWidget(self.open_source)
         actions.addWidget(self.open_work)
@@ -466,6 +472,7 @@ class ItemCard(QFrame):
         self.preset.currentIndexChanged.connect(self._change_preset)
         self.language.currentIndexChanged.connect(self._change_language)
         self.start.clicked.connect(lambda: self._main_window.start_item(self.item_id))
+        self.stop.clicked.connect(lambda: self._main_window.stop_item(self.item_id))
         self.retry_video.clicked.connect(lambda: self._main_window.retry_artifact(self.item_id, "video"))
         self.retry_audio.clicked.connect(lambda: self._main_window.retry_artifact(self.item_id, "audio"))
         self.retry_transcript.clicked.connect(
@@ -620,6 +627,8 @@ class ItemCard(QFrame):
         self.start.setEnabled(
             not scheduled and view.active_stage is None and view.completed_stages < len(STAGE_ORDER)
         )
+        # Start and Stop keep their places, so a double-click never lands on the other one.
+        self.stop.setEnabled(self._main_window.coordinator.is_queued(self.item_id))
         self.open_meeting.setVisible(
             view.item.server_meeting_id is not None and self._main_window.controller.api_base_url is not None
         )
@@ -1061,6 +1070,15 @@ class MainWindow(QMainWindow):
         else:
             self.show_notice("That item is already scheduled.")
 
+    def stop_item(self, item_id: str) -> None:
+        stopped = self.coordinator.stop_queued(item_id)
+        if not stopped:
+            self.show_notice("That item has already started and cannot be stopped.", error=True)
+        self.render_state()
+        if stopped:
+            # Disabling Stop would otherwise pass the keyboard focus on to Remove.
+            self.cards[item_id].language.setFocus()
+
     def start_pending(self) -> None:
         missing = [view for view in self.controller.views() if view.item.client_id is None]
         if missing:
@@ -1202,6 +1220,8 @@ class MainWindow(QMainWindow):
             self.show_notice(f"Item paused safely: {value}", error=True)
         elif kind == "deferred":
             self.show_notice(str(value))
+        elif kind == "stopped":
+            self.show_notice("Item taken out of the queue.")
         elif kind == "completed":
             self.show_notice("Item completed and reconciled with the server.")
         elif kind == "preflight_completed":
