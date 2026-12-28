@@ -81,6 +81,12 @@ suggested title/date, and select a compression preset before pressing **Start
 processing**. That explicit action schedules its pipeline; if another item is
 already using the GPU lane, this item shows **Scheduled** until it begins.
 **Preflight unprobed** remains available for an explicit probe-only check.
+If the server already has a meeting with the same start time as a queued file
+(detected from its name or edited by hand), the card shows a warning that links
+to it. The check runs when files are added, when clients are refreshed, and when
+the meeting time changes; it never blocks processing. Items already sent to the
+server are only rechecked while they show a warning, and queued files are not
+compared with each other.
 Metadata and presets become immutable as soon as meeting creation is attempted,
 because a lost response may hide a committed server row. This preserves the API
 idempotency contract.

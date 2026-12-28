@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from minutory_worker.api import ExistingMeeting
 from minutory_worker.domain import SourceIdentity, Stage, StageStatus, WorkerItem
 from minutory_worker.presentation import (
     ProcessingCoordinator,
@@ -29,6 +30,13 @@ class ClientApi:
 
     def list_clients(self):
         return self.clients
+
+    def find_meetings_starting_at(self, start_times):
+        self.start_times = start_times
+        return (
+            ExistingMeeting(12, None, "Planning", "Acme", "2026-07-10T10:03:47+00:00", "completed"),
+            ExistingMeeting(13, None, "Other", "Acme", "2026-07-11T10:03:47+00:00", "completed"),
+        )
 
 
 def controller(store: StateStore) -> QueueController:
@@ -54,6 +62,35 @@ def test_add_paths_deduplicates_canonical_identity_and_rejects_unsupported(tmp_p
         state.close()
 
 
+def test_duplicates_match_the_same_instant_and_ignore_the_item_itself(
+    store: StateStore, item: WorkerItem
+) -> None:
+    queue = controller(store)
+    candidates = queue.duplicate_candidates()
+    assert candidates == {item.item_id: "2026-07-10T13:03:47+03:00"}
+    check = queue.find_duplicates(candidates)
+    assert queue.api.start_times == ["2026-07-10T13:03:47+03:00"]
+    assert [meeting.id for meeting in check.matches[item.item_id]] == [12]
+
+    own = ExistingMeeting(14, item.item_id, "Planning", "Acme", "2026-07-10T10:03:47+00:00", "pending")
+    queue.api.find_meetings_starting_at = lambda start_times: (own,)
+    assert queue.find_duplicates(candidates).matches[item.item_id] == ()
+
+
+def test_items_without_time_or_already_sent_are_not_duplicate_candidates(
+    store: StateStore, item: WorkerItem
+) -> None:
+    queue = controller(store)
+    queue.update_metadata(item.item_id, title="Planning", local_datetime=None, client_id=7)
+    assert queue.duplicate_candidates() == {}
+    queue.update_metadata(item.item_id, title="Planning", local_datetime="2026-07-10T13:03:47", client_id=7)
+    assert item.item_id in queue.duplicate_candidates()
+    store.reconcile_success(item.item_id, Stage.PROBE)
+    store.start_stage(item.item_id, Stage.MEETING)
+    assert queue.duplicate_candidates() == {}
+    assert item.item_id in queue.duplicate_candidates({item.item_id})
+
+
 def test_dst_gap_is_rejected_before_queue_persistence(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.sqlite3")
     try:
@@ -65,6 +102,15 @@ def test_dst_gap_is_rejected_before_queue_persistence(tmp_path: Path) -> None:
         assert state.list_items() == []
     finally:
         state.close()
+
+
+@pytest.mark.parametrize("value", ["0001-01-01T00:00:00", "0026-07-10T10:00:00", "1000-01-01T00:00:00"])
+def test_times_the_server_would_reject_are_refused_before_saving(
+    store: StateStore, item: WorkerItem, value: str
+) -> None:
+    with pytest.raises(ValueError, match="between the years 1000 and 9999"):
+        controller(store).update_metadata(item.item_id, title="Planning", local_datetime=value, client_id=7)
+    assert store.get_item(item.item_id).meeting_at == "2026-07-10T13:03:47+03:00"
 
 
 def test_metadata_ownership_nullable_datetime_and_post_meeting_refusal(

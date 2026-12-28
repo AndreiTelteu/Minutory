@@ -8,6 +8,7 @@ Route::prefix('v1/worker')
     ->group(function (): void {
         Route::get('clients', [WorkerController::class, 'clients']);
         Route::post('meetings', [WorkerController::class, 'storeMeeting']);
+        Route::post('meetings/duplicates', [WorkerController::class, 'duplicateMeetings']);
         Route::get('meetings/{meeting}', [WorkerController::class, 'showMeeting']);
         Route::post('meetings/{meeting}/artifacts/video', [WorkerController::class, 'video']);
         Route::post('meetings/{meeting}/artifacts/audio', [WorkerController::class, 'audio']);

@@ -17,6 +17,9 @@ def test_main_window_constructs_offscreen(qtbot, store, item, tmp_path):
         def list_clients(self):
             return [{"id": 52, "name": "Client"}]
 
+        def find_meetings_starting_at(self, start_times):
+            return ()
+
     class Orchestrator:
         def __init__(self):
             self.store = store
@@ -63,6 +66,9 @@ def test_window_add_edit_clients_and_state_render_offscreen(qtbot, store, tmp_pa
     class Api:
         def list_clients(self):
             return [{"id": 7, "name": "Acme & Partners"}]
+
+        def find_meetings_starting_at(self, start_times):
+            return ()
 
     class Orchestrator:
         def __init__(self):
@@ -210,3 +216,173 @@ def test_window_add_edit_clients_and_state_render_offscreen(qtbot, store, tmp_pa
     qtbot.waitUntil(lambda: not window.coordinator.busy)
     assert ("video", added_id) in orchestrator.calls
     window.coordinator.close()
+
+
+@pytest.fixture
+def duplicate_window(qtbot, store, tmp_path):
+    from minutory_worker.api import ExistingMeeting
+    from minutory_worker.gui.window import MainWindow
+    from minutory_worker.presentation import QueueController
+
+    class Api:
+        """Holds the meetings on the server; clear `gate` to keep a lookup in flight."""
+
+        def __init__(self):
+            self.meetings = (
+                ExistingMeeting(
+                    12, None, "Review <b>Q3</b>", "Acme", "2026-07-12T06:30:00+00:00", "completed"
+                ),
+            )
+            self.error = None
+            self.lookups = []
+            self.gate = threading.Event()
+            self.gate.set()
+
+        def list_clients(self):
+            return []
+
+        def find_meetings_starting_at(self, start_times):
+            self.lookups.append(start_times)
+            found = self.meetings
+            assert self.gate.wait(5)
+            if self.error:
+                raise RuntimeError(self.error)
+            return found
+
+    class Orchestrator:
+        def __init__(self):
+            self.store = store
+            self.api = Api()
+            self.work_dir = tmp_path / "work"
+
+    orchestrator = Orchestrator()
+    window = MainWindow(
+        QueueController(
+            store, orchestrator.api, timezone="Europe/Bucharest", api_base_url="https://minutory.test"
+        ),
+        orchestrator,
+    )
+    window._duplicate_timer.setInterval(0)
+    qtbot.addWidget(window)
+    wait_for_lookups(qtbot, window, 1)
+    yield window
+    orchestrator.api.gate.set()
+    qtbot.waitUntil(lambda: not window._duplicate_check_running)
+    window.coordinator.close()
+
+
+def wait_for_lookups(qtbot, window, count):
+    """Wait until exactly `count` lookups ran and their results were handled."""
+    qtbot.waitUntil(
+        lambda: (
+            len(window.controller.api.lookups) >= count
+            and not window._duplicate_check_running
+            and not window._duplicate_timer.isActive()
+        )
+    )
+    assert len(window.controller.api.lookups) == count
+
+
+def add_video(window, tmp_path, name):
+    video = tmp_path / name
+    video.write_bytes(b"video")
+    window.add_paths([str(video)])
+    return next(card for card in window.cards.values() if card.name.text() == name)
+
+
+def edit_time(card, value):
+    card.datetime.setText(value)
+    card.datetime.editingFinished.emit()
+
+
+def test_added_duplicate_shows_linked_warning(qtbot, duplicate_window, tmp_path):
+    window = duplicate_window
+    window.controller.api.gate.clear()
+    card = add_video(window, tmp_path, "2026-07-12 09-30-00 Review.mp4")
+    unique = add_video(window, tmp_path, "2026-07-13 09-30-00 Review.mp4")
+    window.controller.api.gate.set()
+    qtbot.waitUntil(lambda: not card.duplicate.isHidden())
+    text = card.duplicate.text()
+    assert 'href="https://minutory.test/meetings/12"' in text
+    assert "Review &lt;b&gt;Q3&lt;/b&gt;" in text
+    assert "Acme · 2026-07-12 09:30:00 · completed" in text
+    assert card.duplicate.openExternalLinks()
+    assert unique.duplicate.isHidden()
+    assert "1 video(s) already exist on the server" in window.notice.text()
+    assert card.start.isEnabled()
+
+
+def test_time_edit_rechecks_duplicates(qtbot, duplicate_window, tmp_path):
+    window = duplicate_window
+    card = add_video(window, tmp_path, "2026-07-12 09-30-00 Review.mp4")
+    wait_for_lookups(qtbot, window, 2)
+    assert not card.duplicate.isHidden()
+    edit_time(card, "2026-07-12T10:00:00")
+    assert card.duplicate.isHidden()
+    wait_for_lookups(qtbot, window, 3)
+    assert card.duplicate.isHidden()
+    edit_time(card, "2026-07-12T09:30:00")
+    wait_for_lookups(qtbot, window, 4)
+    assert not card.duplicate.isHidden()
+
+
+def test_refresh_updates_queued_and_already_sent_items(qtbot, duplicate_window, tmp_path):
+    from minutory_worker.domain import Stage
+
+    window = duplicate_window
+    api = window.controller.api
+    on_server, api.meetings = api.meetings, ()
+    card = add_video(window, tmp_path, "2026-07-12 09-30-00 Review.mp4")
+    wait_for_lookups(qtbot, window, 2)
+    assert card.duplicate.isHidden()
+
+    api.meetings = on_server
+    window.refresh_all()
+    wait_for_lookups(qtbot, window, 3)
+    assert not card.duplicate.isHidden()
+
+    window.controller.store.reconcile_success(card.item_id, Stage.PROBE)
+    window.controller.store.start_stage(card.item_id, Stage.MEETING)
+    api.meetings = ()
+    window.refresh_all()
+    wait_for_lookups(qtbot, window, 4)
+    assert card.duplicate.isHidden()
+
+
+def test_stale_duplicate_results_are_ignored_and_lookups_do_not_overlap(qtbot, duplicate_window, tmp_path):
+    window = duplicate_window
+    api = window.controller.api
+    api.gate.clear()
+    edited = add_video(window, tmp_path, "2026-07-12 09-30-00 Edited.mp4")
+    removed = add_video(window, tmp_path, "2026-07-12 09-30-00 Removed.mp4")
+    qtbot.waitUntil(lambda: len(api.lookups) == 2)
+    shown = []
+    window._set_duplicates = lambda item_id, meetings: shown.append((item_id, bool(meetings)))
+
+    edit_time(edited, "2026-07-12T10:00:00")
+    window.remove_item(removed.item_id)
+    qtbot.waitUntil(lambda: window._duplicate_check_pending)
+    window.check_duplicates()
+    qtbot.wait(20)
+    assert len(api.lookups) == 2
+
+    api.gate.set()
+    wait_for_lookups(qtbot, window, 3)
+    assert (edited.item_id, True) not in shown
+    assert removed.item_id not in dict(shown)
+
+
+def test_failed_duplicate_lookup_is_reported_and_can_run_again(qtbot, duplicate_window, tmp_path):
+    window = duplicate_window
+    window.controller.api.error = "offline"
+    card = add_video(window, tmp_path, "2026-07-12 09-30-00 Review.mp4")
+    wait_for_lookups(qtbot, window, 2)
+    assert window.notice.text().count("Could not check for existing meetings: offline") == 1
+    assert card.duplicate.isHidden()
+    window.check_duplicates()
+    wait_for_lookups(qtbot, window, 3)
+    assert window.notice.text().count("Could not check for existing meetings: offline") == 1
+    window.controller.api.error = None
+    window.check_duplicates()
+    wait_for_lookups(qtbot, window, 4)
+    assert not card.duplicate.isHidden()

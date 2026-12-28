@@ -66,6 +66,6 @@ return Application::configure(basePath: dirname(__DIR__))
                     'code' => $code,
                     'message' => $message,
                 ],
-            ], $status);
+            ], $status, $exception instanceof HttpExceptionInterface ? $exception->getHeaders() : []);
         });
     })->create();

@@ -175,6 +175,48 @@ it('returns an ordered minimal client list', function () {
         ->assertJsonMissingPath('data.0.email');
 });
 
+it('finds every meeting that starts at one of the requested instants', function () {
+    $client = Client::factory()->create(['name' => 'Acme']);
+    $workerItemId = (string) Str::uuid();
+    $fromWorker = createWorkerMeeting($this, [
+        'worker_item_id' => $workerItemId,
+        'client_id' => $client->id,
+        'title' => 'From worker',
+        'meeting_at' => '2026-07-10T13:03:47+03:00',
+    ]);
+    $fromWeb = Meeting::factory()->create(['meeting_at' => '2026-07-11 08:00:00']);
+    Meeting::factory()->create(['meeting_at' => '2026-07-10 10:03:48']);
+    Meeting::factory()->create(['meeting_at' => null]);
+
+    $this->postJson('/api/v1/worker/meetings/duplicates', [
+        'meeting_at' => ['2026-07-10T10:03:47Z', '2026-07-11T11:00:00+03:00', '2026-07-12T11:00:00+03:00'],
+    ], workerHeaders())
+        ->assertOk()
+        ->assertJsonCount(2, 'data')
+        ->assertJsonPath('data.0', [
+            'id' => $fromWorker->id,
+            'worker_item_id' => $workerItemId,
+            'title' => 'From worker',
+            'client_name' => 'Acme',
+            'meeting_at' => '2026-07-10T10:03:47+00:00',
+            'status' => 'pending',
+        ])
+        ->assertJsonPath('data.1.id', $fromWeb->id)
+        ->assertJsonPath('data.1.worker_item_id', null);
+});
+
+it('requires authentication and valid start times for the duplicate lookup', function () {
+    $url = '/api/v1/worker/meetings/duplicates';
+
+    $this->postJson($url, ['meeting_at' => ['2026-07-10T10:03:47Z']])->assertUnauthorized();
+
+    foreach ([[], ['meeting_at' => []], ['meeting_at' => ['2026-07-10T10:03:47']], ['meeting_at' => '2026-07-10T10:03:47Z'], ['meeting_at' => ['9999-12-31T23:59:59-01:00']], ['meeting_at' => ['1000-01-01T00:00:00+01:00']]] as $payload) {
+        $this->postJson($url, $payload, workerHeaders())
+            ->assertUnprocessable()
+            ->assertJsonPath('error.code', 'validation_failed');
+    }
+});
+
 it('creates metadata-only meetings and replays identical metadata idempotently', function () {
     $payload = workerMeetingPayload();
 
@@ -693,6 +735,15 @@ it('enforces configured upload limits and the authenticated API throttle', funct
         ->assertTooManyRequests()
         ->assertJsonPath('error.code', 'rate_limit_exceeded');
 });
+
+it('tells throttled workers when to retry', function (string $limit) {
+    config()->set("services.worker.{$limit}", 1);
+
+    $this->getJson('/api/v1/worker/clients', workerHeaders())->assertOk();
+    $response = $this->getJson('/api/v1/worker/clients', workerHeaders())->assertTooManyRequests();
+
+    expect((int) $response->headers->get('Retry-After'))->toBeGreaterThan(0)->toBeLessThanOrEqual(60);
+})->with(['auth_attempts_per_credential_per_minute', 'throttle_per_minute']);
 
 it('throttles invalid X-Token attempts before authentication', function () {
     config()->set('services.worker.auth_attempts_per_minute', 2);

@@ -5,7 +5,7 @@ import re
 import time
 import uuid
 from base64 import b64encode
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -153,12 +153,24 @@ class MeetingState:
 
 
 @dataclass(frozen=True)
+class ExistingMeeting:
+    id: int
+    worker_item_id: str | None
+    title: str
+    client_name: str | None
+    meeting_at: str
+    status: str
+
+
+@dataclass(frozen=True)
 class ArtifactUploadResult:
     state: str
     sha256: str
     bytes: int
 
 
+DUPLICATE_LOOKUP_LIMIT = 200
+MAX_RETRY_WAIT_SECONDS = 120.0
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 OFFSET_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$")
 
@@ -214,6 +226,47 @@ class WorkerApiClient:
                 "invalid_response", "Server returned an invalid client list.", None, transient=False
             )
         return result
+
+    def find_meetings_starting_at(self, start_times: Sequence[str]) -> tuple[ExistingMeeting, ...]:
+        found: list[ExistingMeeting] = []
+        for offset in range(0, len(start_times), DUPLICATE_LOOKUP_LIMIT):
+            response = self._request(
+                "POST",
+                "/meetings/duplicates",
+                json_body={"meeting_at": list(start_times[offset : offset + DUPLICATE_LOOKUP_LIMIT])},
+                # Advisory only: retries would spend the rate limit that uploads need.
+                retryable=False,
+            )
+            data = response.get("data")
+            if not isinstance(data, list):
+                raise self._invalid_response("Server returned an invalid duplicate list.")
+            found.extend(self._parse_existing_meeting(raw) for raw in data)
+        return tuple(found)
+
+    def _parse_existing_meeting(self, raw: object) -> ExistingMeeting:
+        if not isinstance(raw, dict):
+            raise self._invalid_response("Server returned an invalid duplicate meeting.")
+        worker_item_id = raw.get("worker_item_id")
+        title = raw.get("title")
+        client_name = raw.get("client_name")
+        meeting_at = raw.get("meeting_at")
+        status = raw.get("status")
+        if (
+            not isinstance(title, str)
+            or not isinstance(meeting_at, str)
+            or not isinstance(status, str)
+            or not (client_name is None or isinstance(client_name, str))
+        ):
+            raise self._invalid_response("Server returned an invalid duplicate meeting.")
+        _parse_offset_datetime(meeting_at)
+        return ExistingMeeting(
+            id=_positive_int(raw.get("id")),
+            worker_item_id=None if worker_item_id is None else _canonical_uuid4(worker_item_id),
+            title=title,
+            client_name=client_name,
+            meeting_at=meeting_at,
+            status=status,
+        )
 
     def create_meeting(self, item: WorkerItem) -> MeetingState:
         if item.client_id is None:
@@ -310,7 +363,7 @@ class WorkerApiClient:
             or meeting.client_id != item.client_id
             or meeting.title != item.title
             or meeting.duration_seconds != item.duration_seconds
-            or not _same_instant(meeting.meeting_at, item.meeting_at)
+            or not same_instant(meeting.meeting_at, item.meeting_at)
         )
         if mismatched:
             raise self._invalid_response("Server meeting metadata does not match the requested item.")
@@ -436,7 +489,9 @@ class WorkerApiClient:
             if not retryable or not last_error.transient or attempt >= self._max_attempts:
                 raise last_error from None
             self._sleeper(
-                last_error.retry_after if last_error.retry_after is not None else min(2 ** (attempt - 1), 8)
+                min(last_error.retry_after, MAX_RETRY_WAIT_SECONDS)
+                if last_error.retry_after is not None
+                else min(2 ** (attempt - 1), 8)
             )
         raise AssertionError("unreachable")
 
@@ -557,7 +612,7 @@ def _parse_offset_datetime(value: str) -> datetime:
     return parsed
 
 
-def _same_instant(left: str | None, right: str | None) -> bool:
+def same_instant(left: str | None, right: str | None) -> bool:
     if left is None or right is None:
         return left is right
     return _parse_offset_datetime(left).astimezone(UTC) == _parse_offset_datetime(right).astimezone(UTC)

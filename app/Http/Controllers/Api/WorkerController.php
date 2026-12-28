@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Worker\AudioUploadRequest;
 use App\Http\Requests\Worker\CreateMeetingRequest;
+use App\Http\Requests\Worker\FindDuplicateMeetingsRequest;
 use App\Http\Requests\Worker\SpeakersUploadRequest;
 use App\Http\Requests\Worker\TranscriptUploadRequest;
 use App\Http\Requests\Worker\VideoUploadRequest;
@@ -13,6 +14,7 @@ use App\Models\Meeting;
 use App\Models\WorkerIngestion;
 use App\Services\WorkerArtifactService;
 use App\Services\WorkerMeetingService;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Storage;
 
@@ -37,6 +39,31 @@ class WorkerController extends Controller
         return response()->json([
             'data' => $this->meetingData($result['meeting']),
         ], $result['created'] ? 201 : 200);
+    }
+
+    public function duplicateMeetings(FindDuplicateMeetingsRequest $request): JsonResponse
+    {
+        $startTimes = array_map(
+            fn (string $value): string => CarbonImmutable::parse($value)->utc()->format('Y-m-d H:i:s'),
+            $request->validated('meeting_at'),
+        );
+
+        $meetings = Meeting::query()
+            ->with(['client:id,name', 'workerIngestion:id,meeting_id,worker_item_id'])
+            ->whereIn('meeting_at', array_unique($startTimes))
+            ->orderBy('id')
+            ->get();
+
+        return response()->json([
+            'data' => $meetings->map(fn (Meeting $meeting): array => [
+                'id' => $meeting->id,
+                'worker_item_id' => $meeting->workerIngestion?->worker_item_id,
+                'title' => $meeting->title,
+                'client_name' => $meeting->client?->name,
+                'meeting_at' => $meeting->meeting_at->utc()->toIso8601String(),
+                'status' => $meeting->status,
+            ]),
+        ]);
     }
 
     public function showMeeting(Meeting $meeting): JsonResponse

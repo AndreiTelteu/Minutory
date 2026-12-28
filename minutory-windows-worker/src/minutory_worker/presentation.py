@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import shutil
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from .api import ExistingMeeting, same_instant
 from .domain import (
     IO_STAGES,
     STAGE_ORDER,
@@ -174,8 +175,18 @@ class AddResult:
     errors: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class DuplicateCheck:
+    """Meetings already on the server, for the start time each item had when checked."""
+
+    checked: Mapping[str, str]
+    matches: Mapping[str, tuple[ExistingMeeting, ...]]
+
+
 class ApiWithClients(Protocol):
     def list_clients(self) -> list[dict[str, object]]: ...
+
+    def find_meetings_starting_at(self, start_times: Sequence[str]) -> tuple[ExistingMeeting, ...]: ...
 
 
 def _required_int(value: object, label: str) -> int:
@@ -292,6 +303,28 @@ class QueueController:
                 raise ValueError("Server returned an invalid client name.")
             clients.append(ClientChoice(client_id, name.strip()))
         return tuple(clients)
+
+    def duplicate_candidates(self, flagged: Collection[str] = ()) -> dict[str, str]:
+        """Start times of the unsent items, plus the already flagged ones to refresh."""
+        return {
+            view.item.item_id: view.item.meeting_at
+            for view in self.views()
+            if view.item.meeting_at is not None and (not view.metadata_locked or view.item.item_id in flagged)
+        }
+
+    def find_duplicates(self, candidates: Mapping[str, str]) -> DuplicateCheck:
+        meetings = self.api.find_meetings_starting_at(sorted(set(candidates.values())))
+        return DuplicateCheck(
+            checked=dict(candidates),
+            matches={
+                item_id: tuple(
+                    meeting
+                    for meeting in meetings
+                    if meeting.worker_item_id != item_id and same_instant(meeting.meeting_at, meeting_at)
+                )
+                for item_id, meeting_at in candidates.items()
+            },
+        )
 
     def update_metadata(
         self,

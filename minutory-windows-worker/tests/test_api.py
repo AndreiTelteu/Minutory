@@ -88,6 +88,60 @@ def test_exact_paths_payload_auth_and_forced_false(item) -> None:
     assert "secret-test-token" not in repr(client)
 
 
+def duplicate_response(**overrides):
+    return {
+        "id": 12,
+        "worker_item_id": None,
+        "title": "Planning",
+        "client_name": "Acme",
+        "meeting_at": "2026-07-10T10:03:47+00:00",
+        "status": "completed",
+        **overrides,
+    }
+
+
+def test_duplicate_lookup_posts_start_times_in_batches() -> None:
+    transport = RecordingTransport(
+        [response(200, {"data": [duplicate_response()]}), response(200, {"data": []})]
+    )
+    client = WorkerApiClient("https://example.test", "token", transport)
+    times = [f"2026-07-10T13:{index // 60:02d}:{index % 60:02d}+03:00" for index in range(201)]
+    (meeting,) = client.find_meetings_starting_at(times)
+    assert (meeting.id, meeting.title, meeting.client_name) == (12, "Planning", "Acme")
+    assert {call["url"] for call in transport.calls} == {
+        "https://example.test/api/v1/worker/meetings/duplicates"
+    }
+    assert [call["json_body"]["meeting_at"] for call in transport.calls] == [times[:200], times[200:]]
+
+
+def test_duplicate_lookup_is_not_retried() -> None:
+    transport = RecordingTransport([response(429, {"error": {"code": "rate_limit_exceeded"}})])
+    client = WorkerApiClient("https://example.test", "token", transport)
+    with pytest.raises(ApiError, match="429"):
+        client.find_meetings_starting_at(["2026-07-10T10:03:47Z"])
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        None,
+        ["bad"],
+        [duplicate_response(id="12")],
+        [duplicate_response(title=None)],
+        [duplicate_response(meeting_at="2026-07-10 10:03:47")],
+        [duplicate_response(worker_item_id="nope")],
+    ],
+)
+def test_duplicate_lookup_rejects_malformed_responses(data) -> None:
+    client = WorkerApiClient(
+        "https://example.test", "token", RecordingTransport([response(200, {"data": data})])
+    )
+    with pytest.raises(ApiError) as caught:
+        client.find_meetings_starting_at(["2026-07-10T10:03:47Z"])
+    assert caught.value.code == "invalid_response"
+
+
 def test_optional_basic_auth_and_custom_header_apply_to_every_request(item) -> None:
     transport = RecordingTransport(
         [
@@ -287,6 +341,20 @@ def test_create_rejects_malformed_or_mismatched_immutable_metadata(item, field, 
         client.create_meeting(item)
     assert len(transport.calls) == 1
     assert transport.calls[0]["url"].endswith("/meetings")
+
+
+def test_retry_after_wait_is_honored_up_to_a_limit() -> None:
+    waits: list[float] = []
+    transport = RecordingTransport(
+        [
+            response(429, {}, {"Retry-After": "45"}),
+            response(503, {}, {"Retry-After": "3600"}),
+            response(200, {"data": []}),
+        ]
+    )
+    client = WorkerApiClient("https://example.test", "token", transport, sleeper=waits.append)
+    assert client.list_clients() == []
+    assert waits == [45, 120]
 
 
 def test_retry_after_delta_and_http_dates() -> None:

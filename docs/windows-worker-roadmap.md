@@ -24,6 +24,7 @@ All endpoints are under `/api/v1/worker` and protected by a constant-time `X-Tok
 |---|---|---|
 | `GET` | `/clients` | Ordered `{id,name}` client list |
 | `POST` | `/meetings` | Idempotently create/recover a metadata-only meeting |
+| `POST` | `/meetings/duplicates` | List meetings whose start time equals one of the `meeting_at` values (max 200) |
 | `GET` | `/meetings/{meeting}` | Reconcile meeting and artifact state |
 | `POST` | `/meetings/{meeting}/artifacts/video` | Upload/retry video independently |
 | `POST` | `/meetings/{meeting}/artifacts/audio` | Upload/retry mono 16 kHz PCM WAV independently |

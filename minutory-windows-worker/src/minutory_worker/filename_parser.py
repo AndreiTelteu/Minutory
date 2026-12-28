@@ -66,7 +66,14 @@ def local_datetime_to_offset_iso(value: str, timezone: str = "Europe/Bucharest")
     except ZoneInfoNotFoundError as exception:
         raise ValueError("Expected a valid IANA timezone.") from exception
     aware = parsed.replace(tzinfo=zone, fold=0)
-    round_trip = aware.astimezone(UTC).astimezone(zone).replace(tzinfo=None)
+    # The server rejects anything outside this UTC range, after the metadata is locked.
+    try:
+        utc = aware.astimezone(UTC)
+    except OverflowError:
+        utc = None
+    if utc is None or utc.year < 1000:
+        raise ValueError("Meeting time must be between the years 1000 and 9999 in UTC.")
+    round_trip = utc.astimezone(zone).replace(tzinfo=None)
     if round_trip != parsed:
         raise ValueError("Local datetime does not exist because of a DST transition.")
     offset = aware.utcoffset()

@@ -22,7 +22,7 @@ class ThrottleAuthenticatedWorker
                     'code' => 'rate_limit_exceeded',
                     'message' => 'Too many worker API requests.',
                 ],
-            ], 429);
+            ], 429, ['Retry-After' => RateLimiter::availableIn($key)]);
         }
 
         RateLimiter::hit($key, 60);

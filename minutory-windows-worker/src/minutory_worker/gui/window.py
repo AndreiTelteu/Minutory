@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from html import escape
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QUrl, Signal
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -40,10 +41,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..api import ExistingMeeting
 from ..domain import STAGE_ORDER, Stage
 from ..orchestrator import Orchestrator
 from ..presentation import (
     ClientChoice,
+    DuplicateCheck,
     ItemView,
     ProcessingCoordinator,
     QueueController,
@@ -83,6 +86,10 @@ QLabel#notice {
 QLabel#noticeError {
   background: rgba(239, 68, 68, 0.08); border: 1px solid #7f1d1d;
   border-radius: 6px; color: #f87171; padding: 8px 11px;
+}
+QLabel#duplicateWarning {
+  background: rgba(245, 158, 11, 0.10); border: 1px solid #78350f;
+  border-radius: 6px; color: #fbbf24; padding: 8px 11px;
 }
 QFrame#card { background: #1f1f21; border: 1px solid #2a2a2d; border-radius: 8px; }
 QFrame#card:hover { border-color: #3a3a3e; }
@@ -320,6 +327,16 @@ class ItemCard(QFrame):
         self.path.setWordWrap(True)
         root.addWidget(self.path)
 
+        self.duplicate = QLabel()
+        self.duplicate.setObjectName("duplicateWarning")
+        self.duplicate.setAccessibleName("Duplicate meeting warning")
+        self.duplicate.setTextFormat(Qt.TextFormat.RichText)
+        self.duplicate.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.duplicate.setOpenExternalLinks(True)
+        self.duplicate.setWordWrap(True)
+        self.duplicate.hide()
+        root.addWidget(self.duplicate)
+
         fields = QHBoxLayout()
         fields.setSpacing(10)
         self.client = QComboBox()
@@ -485,6 +502,20 @@ class ItemCard(QFrame):
         self.client.setCurrentIndex(max(0, index))
         self.client.blockSignals(False)
 
+    def set_duplicates(self, meetings: tuple[ExistingMeeting, ...]) -> None:
+        controller = self._main_window.controller
+        lines = []
+        for meeting in meetings:
+            label = escape(f"#{meeting.id} {meeting.title}")
+            if controller.api_base_url is not None:
+                url = escape(f"{controller.api_base_url}/meetings/{meeting.id}")
+                label = f'<a href="{url}" style="color:#a5b4fc">{label}</a>'
+            started = offset_iso_to_local(meeting.meeting_at, controller.timezone).replace("T", " ")
+            details = " · ".join(part for part in (meeting.client_name, started, meeting.status) if part)
+            lines.append(f"{label} · {escape(details)}")
+        self.duplicate.setText("<br>".join(["Already on the server with the same start time:", *lines]))
+        self.duplicate.setVisible(bool(meetings))
+
     def _save_metadata(self) -> None:
         if not self.title.hasAcceptableInput():
             return
@@ -601,6 +632,13 @@ class MainWindow(QMainWindow):
         self.orchestrator = orchestrator
         self.cards: dict[str, ItemCard] = {}
         self.clients: tuple[ClientChoice, ...] = ()
+        self.duplicates: dict[str, tuple[ExistingMeeting, ...]] = {}
+        self._duplicate_check_running = False
+        self._duplicate_check_pending = False
+        self._duplicate_timer = QTimer(self)
+        self._duplicate_timer.setSingleShot(True)
+        self._duplicate_timer.setInterval(500)
+        self._duplicate_timer.timeout.connect(self._start_duplicate_check)
         self.pool = QThreadPool.globalInstance()
         self.bridge = EventBridge()
         self.bridge.pipeline_event.connect(self._pipeline_event)
@@ -823,6 +861,62 @@ class MainWindow(QMainWindow):
         messages.extend(result.errors)
         self.show_notice(" ".join(messages) or "No files were added.", error=bool(result.errors))
         self.render_state()
+        if result.added:
+            self.check_duplicates()
+
+    def check_duplicates(self) -> None:
+        self._duplicate_timer.start()
+
+    def _start_duplicate_check(self) -> None:
+        if self._duplicate_check_running:
+            self._duplicate_check_pending = True
+            return
+        flagged = {item_id for item_id, meetings in self.duplicates.items() if meetings}
+        candidates = self.controller.duplicate_candidates(flagged)
+        if not candidates:
+            return
+        self._duplicate_check_running = True
+        task = Task(lambda: self.controller.find_duplicates(candidates))
+        task.signals.succeeded.connect(self._duplicates_checked)
+        task.signals.failed.connect(self._duplicates_failed)
+        self.pool.start(task)
+
+    def _duplicates_checked(self, result: object) -> None:
+        self._duplicate_check_finished()
+        check = cast(DuplicateCheck, result)
+        newly_found = 0
+        for item_id, meetings in check.matches.items():
+            # The item may have been removed or given another time meanwhile.
+            if (
+                item_id not in self.cards
+                or self.controller.store.get_item(item_id).meeting_at != check.checked[item_id]
+            ):
+                continue
+            newly_found += bool(meetings) and not self.duplicates.get(item_id)
+            self._set_duplicates(item_id, meetings)
+        if newly_found:
+            self._append_notice(
+                f"{newly_found} video(s) already exist on the server; see the warnings below."
+            )
+
+    def _duplicate_check_finished(self) -> None:
+        self._duplicate_check_running = False
+        if self._duplicate_check_pending:
+            self._duplicate_check_pending = False
+            self.check_duplicates()
+
+    def _duplicates_failed(self, message: str) -> None:
+        self._duplicate_check_finished()
+        self._append_notice(f"Could not check for existing meetings: {message}")
+
+    def _set_duplicates(self, item_id: str, meetings: tuple[ExistingMeeting, ...]) -> None:
+        self.duplicates[item_id] = meetings
+        self.cards[item_id].set_duplicates(meetings)
+
+    def _append_notice(self, message: str) -> None:
+        if message in self.notice.text():
+            return
+        self.show_notice(f"{self.notice.text()} {message}", error=True)
 
     def refresh_clients(self) -> None:
         self.refresh_button.setEnabled(False)
@@ -838,6 +932,7 @@ class MainWindow(QMainWindow):
         self.show_notice(f"Connected · {len(self.clients)} client(s) available.")
         for view in self.controller.views():
             self.cards[view.item.item_id].set_clients(self.clients, view.item.client_id)
+        self.check_duplicates()
 
     def _clients_failed(self, message: str) -> None:
         self.refresh_button.setEnabled(True)
@@ -887,6 +982,7 @@ class MainWindow(QMainWindow):
         existing = {view.item.item_id for view in views}
         for item_id in set(self.cards) - existing:
             card = self.cards.pop(item_id)
+            self.duplicates.pop(item_id, None)
             self.queue_layout.removeWidget(card)
             card.deleteLater()
         for view in views:
@@ -905,13 +1001,17 @@ class MainWindow(QMainWindow):
 
     def save_metadata(self, item_id: str, title: str, local_datetime: str, client_id: int | None) -> None:
         try:
-            self.controller.update_metadata(
+            previous = self.controller.store.get_item(item_id).meeting_at
+            updated = self.controller.update_metadata(
                 item_id,
                 title=title,
                 local_datetime=local_datetime or None,
                 client_id=client_id,
             )
             self.show_notice("Metadata saved.")
+            if updated.meeting_at != previous:
+                self._set_duplicates(item_id, ())
+                self.check_duplicates()
         except Exception as exception:
             self.show_notice(str(exception), error=True)
             self.cards[item_id].apply_view(
@@ -1148,5 +1248,6 @@ class MainWindow(QMainWindow):
         if not self.coordinator.close():
             event.ignore()
             return
+        self._duplicate_timer.stop()
         self._save_window_geometry()
         event.accept()

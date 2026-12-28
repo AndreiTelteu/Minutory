@@ -113,8 +113,8 @@ read the [separate Windows Worker README](minutory-windows-worker/README.md) and
 
 The web interface uses Inertia rather than a separate public SPA API. The
 Windows application communicates through the Bearer-authenticated
-`/api/v1/worker` API, which supports client lookup, idempotent meeting creation,
-reconciliation, and separate video, audio, and transcript uploads.
+`/api/v1/worker` API, which supports client lookup, duplicate meeting lookup,
+idempotent meeting creation, reconciliation, and separate video, audio, and transcript uploads.
 
 SQLite is the default development and test database. Laravel connections are
 also configured for MySQL, MariaDB, PostgreSQL, and SQL Server; deployments using
